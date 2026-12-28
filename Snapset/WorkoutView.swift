@@ -11,7 +11,8 @@ struct WorkoutView: View {
     var body: some View {
         NavigationStack {
             if let session = active.first {
-                SessionView(session: session) { summary = $0 }
+                SessionView(session: session, store: SwiftDataWorkoutStore(context: context)) { summary = $0 }
+                    .id(session.persistentModelID)  // a new workout gets a fresh model
             } else {
                 StartWorkoutView()
             }
@@ -164,52 +165,26 @@ struct CountdownView: View {
 
 /// The workout as a roadmap: one step per planned exercise, top to bottom, with planned start times.
 /// The current step is open; done steps collapse; any step can be tapped to make it current.
+/// Layout only: what happens on a tap lives in WorkoutSessionModel.
 struct SessionView: View {
-    @Environment(\.modelContext) private var context
     @AppStorage("weightUnit") private var unit: WeightUnit = .kg
     @AppStorage("goal") private var goal: Goal = .muscle
-    @Bindable var session: WorkoutSession
-    let onFinish: (WorkoutSummary) -> Void
-    @Query private var exercises: [Exercise]
-    @State private var sheet: Sheet?
     @AppStorage("openLogSet") private var openLogSet = false  // set by Log set in the Dynamic Island
     @AppStorage("confirmFinish") private var confirmFinish = false  // set by Finish in the Dynamic Island while sets are left
-    @State private var confirmingFinish = false
-    @State private var targets: [String: Progression.Target] = [:]
-    @State private var chosen: Int?  // a step the lifter tapped; nil follows the plan
-    @State private var toast: Toast?
-    @State private var keepGoing = false  // "Keep going" on the all-sets-done card hides it until the plan has sets to do again
-    @State private var pausedLog: Exercise?  // Log set tapped while paused: ask before the clock runs again
+    @State private var model: WorkoutSessionModel
+    let onFinish: (WorkoutSummary) -> Void
 
-    init(session: WorkoutSession, onFinish: @escaping (WorkoutSummary) -> Void) {
-        self.session = session
+    init(session: WorkoutSession, store: WorkoutStore, onFinish: @escaping (WorkoutSummary) -> Void) {
+        _model = State(initialValue: WorkoutSessionModel(session: session, store: store))
         self.onFinish = onFinish
     }
 
-    enum Sheet: Identifiable {
-        case log(Exercise)
-        case edit(SetEntry)
-
-        var id: PersistentIdentifier {
-            switch self {
-            case .log(let exercise): exercise.persistentModelID
-            case .edit(let set): set.persistentModelID
-            }
-        }
-    }
-
-    struct Toast: Equatable {
-        let id = UUID()
-        let message: String
-        let isBest: Bool
-        let undo: () -> Void
-
-        static func == (a: Toast, b: Toast) -> Bool { a.id == b.id }
-    }
+    private var session: WorkoutSession { model.session }
 
     var body: some View {
-        let byID = Dictionary(exercises.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        let current = chosen ?? upNext
+        @Bindable var model = model
+        let current = model.current
+        let allDone = model.allDone
         ScrollViewReader { proxy in
             ScrollView {
                 VStack(spacing: Snap.Spacing.xl) {
@@ -219,7 +194,7 @@ struct SessionView: View {
                     }
                     VStack(spacing: 0) {
                         ForEach(Array(session.plan.enumerated()), id: \.offset) { index, planned in
-                            if let exercise = byID[planned.exerciseID] {
+                            if let exercise = model.exercise(id: planned.exerciseID) {
                                 step(index: index, planned: planned, exercise: exercise, current: current)
                                     .id(index)
                             }
@@ -227,7 +202,7 @@ struct SessionView: View {
                     }
                 }
                 .padding(Snap.Spacing.l)
-                .padding(.bottom, toast == nil ? 0 : 80)  // room to scroll the last step clear of the toast
+                .padding(.bottom, model.toast == nil ? 0 : 80)  // room to scroll the last step clear of the toast
             }
             .onAppear { if let current { proxy.scrollTo(current, anchor: .top) } }
             .onChange(of: allDone) { _, done in
@@ -242,70 +217,60 @@ struct SessionView: View {
         .snapAnimation(value: session.restEndsAt)
         .snapAnimation(value: allDone)
         .sensoryFeedback(.success, trigger: allDone) { _, done in done }
-        .onChange(of: upNext == nil) { _, finished in if !finished { keepGoing = false } }
+        .onChange(of: model.upNext == nil) { _, finished in if !finished { model.keepGoing = false } }
         .task { await WorkoutReminders.requestAccess() }
         .overlay(alignment: .bottom) {
-            if let toast {
+            if let toast = model.toast {
                 UndoToast(toast.message, isBest: toast.isBest) {
-                    self.toast = nil
+                    model.toast = nil
                     toast.undo()
                 }
                     .padding(Snap.Spacing.l)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
-        .snapAnimation(Snap.Motion.quick, value: toast)
-        .sensoryFeedback(trigger: toast) { _, new in new.map { $0.isBest ? Snap.Haptic.newBest : Snap.Haptic.setSaved } }
-        .task(id: toast?.id) {
-            guard toast != nil else { return }
+        .snapAnimation(Snap.Motion.quick, value: model.toast)
+        .sensoryFeedback(trigger: model.toast) { _, new in new.map { $0.isBest ? Snap.Haptic.newBest : Snap.Haptic.setSaved } }
+        .task(id: model.toast?.id) {
+            guard model.toast != nil else { return }
             try? await Task.sleep(for: .seconds(5))
-            if !Task.isCancelled { toast = nil }
+            if !Task.isCancelled { model.toast = nil }
         }
         .task(id: session.restEndsAt) {
             guard let restEnds = session.restEndsAt else { return }
             try? await Task.sleep(for: .seconds(max(0, restEnds.timeIntervalSinceNow)))
-            // The rest ran out. A pause holds the rest; resuming moves its end (WorkoutTimes.togglePause) and restarts this task.
-            if !Task.isCancelled, session.pausedAt == nil {
-                session.settleRest()
-                try? context.save()
-            }
+            if !Task.isCancelled { model.restRanOut() }
         }
         .navigationTitle(session.routineName ?? "Workout")
         .navigationBarTitleDisplayMode(.inline)  // centred above the centred clock, so the header reads as one column
         // An alert, not a confirmationDialog: on iOS 26+ the dialog pops over the button instead of centering.
-        .alert(session.sets.isEmpty ? "Discard this workout?" : "Finish this workout?", isPresented: $confirmingFinish) {
+        .alert(session.sets.isEmpty ? "Discard this workout?" : "Finish this workout?", isPresented: $model.confirmingFinish) {
             Button("Cancel", role: .cancel) {}
             Button(session.sets.isEmpty ? "Discard" : "Finish", role: session.sets.isEmpty ? .destructive : nil, action: finish)
         } message: {
+            let setsLeft = model.setsLeft
             Text(session.sets.isEmpty ? "No sets were logged, so nothing will be saved."
                                       : setsLeft > 0 ? "You still have \(setsLeft) planned \(setsLeft == 1 ? "set" : "sets") left. The \(session.sets.count) you logged will be saved."
                                       : "\(session.sets.count) sets will be saved to your history.")
         }
-        .alert("Your workout is paused", isPresented: Binding(get: { pausedLog != nil }, set: { if !$0 { pausedLog = nil } }),
-               presenting: pausedLog) { exercise in
+        .alert("Your workout is paused", isPresented: Binding(get: { model.pausedLog != nil }, set: { if !$0 { model.pausedLog = nil } }),
+               presenting: model.pausedLog) { exercise in
             Button("Cancel", role: .cancel) {}
-            Button("Add set") {
-                session.togglePause()
-                try? context.save()
-                sheet = .log(exercise)
-            }
+            Button("Add set") { model.resumeAndLog(exercise) }
         } message: { _ in
             Text("Adding a set starts the workout clock again. Cancel keeps it paused.")
         }
-        .sheet(item: $sheet) { sheet in
+        .sheet(item: $model.sheet) { sheet in
             switch sheet {
             case .log(let exercise):
-                // The target pre-fills the first set; later sets repeat what was just lifted.
-                let target = sets(of: exercise).isEmpty ? targets[exercise.id] : nil
-                SetConfirmView(exercise: exercise,
-                               targetKg: target?.weightKg,
-                               targetReps: target?.change == .hold ? nil : target?.reps.lowerBound) { weightKg, reps in
-                    log(exercise, weightKg: weightKg, reps: reps)
+                let prefill = model.prefill(for: exercise)
+                SetConfirmView(exercise: exercise, targetKg: prefill.kg, targetReps: prefill.reps) { weightKg, reps in
+                    model.log(exercise, weightKg: weightKg, reps: reps)
                 }
             case .edit(let set):
                 if let exercise = set.exercise {
-                    SetConfirmView(exercise: exercise, editing: set, onDelete: { delete(set) }) { weightKg, reps in
-                        change(set, weightKg: weightKg, reps: reps)
+                    SetConfirmView(exercise: exercise, editing: set, onDelete: { model.delete(set) }) { weightKg, reps in
+                        model.change(set, weightKg: weightKg, reps: reps)
                     }
                 }
             }
@@ -313,26 +278,27 @@ struct SessionView: View {
         .onChange(of: confirmFinish, initial: true) { _, open in
             guard open else { return }
             confirmFinish = false
-            confirmingFinish = true
+            model.confirmingFinish = true
         }
         .onChange(of: openLogSet, initial: true) { _, open in
             guard open else { return }
             openLogSet = false
-            let byID = Dictionary(exercises.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-            if let index = chosen ?? upNext, let exercise = byID[session.plan[index].exerciseID] { requestLog(exercise) }
+            model.logCurrentStep()
         }
         // Keeps the Dynamic Island's next set and pause state in step with this screen.
         .task(id: "\(session.sets.count)-\(String(describing: session.pausedAt))-\(String(describing: session.restEndsAt))-\(goal.rawValue)-\(unit.rawValue)") {
-            WorkoutActivity.sync(session, in: context)
+            model.syncActivity()
         }
         .task(id: "\(goal.rawValue)-\(unit.rawValue)") {
-            targets = nextTargets(excluding: session)
+            model.goal = goal
+            model.unit = unit
+            model.refreshTargets()
         }
     }
 
-    /// Every planned set is logged: ask once, on the screen, instead of ending the workout on its own,
-    /// since people often add an extra set.
-    private var allDone: Bool { upNext == nil && !session.sets.isEmpty && !keepGoing }
+    private func finish() {
+        if let summary = model.finish() { onFinish(summary) }
+    }
 
     private var doneCard: some View {
         VStack(alignment: .leading, spacing: Snap.Spacing.m) {
@@ -341,7 +307,7 @@ struct SessionView: View {
                 Text("Finish to save it to your history, or keep going if you want an extra set.").snapText(.secondary)
             }
             PrimaryButton("Finish workout", systemImage: "checkmark", style: .finish, action: finish)
-            SecondaryButton("Keep going") { keepGoing = true }
+            SecondaryButton("Keep going") { model.keepGoing = true }
         }
         .padding(Snap.Spacing.l)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -364,20 +330,17 @@ struct SessionView: View {
             }
             .frame(maxWidth: .infinity)
             .accessibilityElement(children: .combine)
-            WorkoutControls(paused: session.pausedAt != nil) {
-                session.togglePause()
-                try? context.save()
-            } finish: {
-                confirmingFinish = true
+            WorkoutControls(paused: session.pausedAt != nil, togglePause: model.togglePause) {
+                model.confirmingFinish = true
             }
         }
     }
 
     @ViewBuilder
     private func step(index: Int, planned: PlannedExercise, exercise: Exercise, current: Int?) -> some View {
-        let logged = sets(of: exercise)
+        let logged = model.sets(of: exercise)
         let done = logged.count >= planned.targetSets
-        let target = targets[exercise.id]
+        let target = model.targets[exercise.id]
         let reps = (target?.reps).map(Self.repsText) ?? "\(planned.targetReps ?? goal.repRange.lowerBound) reps"
         let state: RoadmapStepState = index == current ? .current : done ? .done : .upcoming
         let detail = switch state {
@@ -386,18 +349,16 @@ struct SessionView: View {
         default: "\(planned.targetSets) sets · about \(minutes(for: planned)) min"
         }
         RoadmapStep(title: exercise.name, detail: detail, state: state,
-                    isLast: index == session.plan.count - 1, onSelect: { chosen = index }) {
+                    isLast: index == session.plan.count - 1, onSelect: { model.chosen = index }) {
             if session.restEndsAt != nil {
                 // Between sets the step goes quiet: the countdown and what comes next.
-                // Ticks on the workout clock's seconds, so the two numbers change together.
+                // Only this leaf ticks each second, on the workout clock's seconds, so the two numbers change together.
                 TimelineView(.periodic(from: session.times.tickStart, by: 1)) { timeline in
                     RestTimer(remaining: (session.restRemaining(at: timeline.date) ?? 0).rounded(), total: session.restSeconds,
-                              paused: session.pausedAt != nil, next: nextLine) {
-                        session.endRest()
-                        try? context.save()
+                              paused: session.pausedAt != nil, next: model.nextLine) {
+                        model.endRest()
                     } onAddThirty: {
-                        session.addRest(30)
-                        try? context.save()
+                        model.addRest(30)
                     }
                 }
                 setRows(logged)
@@ -410,9 +371,9 @@ struct SessionView: View {
                 setRows(logged)
                 // Only the step with sets still to do gets the orange button; while paused, Resume has it.
                 if done {
-                    SecondaryButton("Log another set", systemImage: "plus") { requestLog(exercise) }
+                    SecondaryButton("Log another set", systemImage: "plus") { model.requestLog(exercise) }
                 } else {
-                    PrimaryButton("Log set", style: session.pausedAt == nil ? .accent : .neutral) { requestLog(exercise) }
+                    PrimaryButton("Log set", style: session.pausedAt == nil ? .accent : .neutral) { model.requestLog(exercise) }
                 }
             }
         }
@@ -420,15 +381,15 @@ struct SessionView: View {
 
     private func setRows(_ logged: [SetEntry]) -> some View {
         ForEach(Array(logged.enumerated()), id: \.element.id) { index, set in
-            Button { sheet = .edit(set) } label: {
+            Button { model.sheet = .edit(set) } label: {
                 SetRow(number: index + 1, weight: unit.fromKg(set.weightKg), reps: set.reps, unit: unit.rawValue)
                     .contentShape(.rect)
             }
             .buttonStyle(.plain)
             .accessibilityHint("Edit this set")
             .contextMenu {
-                Button("Edit set", systemImage: "pencil") { sheet = .edit(set) }
-                Button("Delete set", systemImage: "trash") { delete(set) }
+                Button("Edit set", systemImage: "pencil") { model.sheet = .edit(set) }
+                Button("Delete set", systemImage: "trash") { model.delete(set) }
             }
         }
     }
@@ -444,124 +405,6 @@ struct SessionView: View {
 
     /// shortcut: a fixed guess at how long one set takes; upgrade once timed sets are measured.
     private static let secondsPerSet = 40
-
-    /// "Next: 42.5 kg × 10" under the rest timer: another set of the current exercise, or the first set of the next one.
-    private var nextLine: String? {
-        let byID = Dictionary(exercises.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        if let index = chosen ?? upNext, let exercise = byID[session.plan[index].exerciseID],
-           sets(of: exercise).count < session.plan[index].targetSets, let last = sets(of: exercise).last {
-            return "Next: " + load(kg: last.weightKg, reps: last.reps)
-        }
-        guard let index = upNext, let exercise = byID[session.plan[index].exerciseID] else { return nil }
-        guard let target = targets[exercise.id], let kg = target.weightKg else { return "Next: \(exercise.name)" }
-        return "Next: \(exercise.name), " + load(kg: kg, reps: target.reps.lowerBound)
-    }
-
-    private func load(kg: Double, reps: Int) -> String {
-        kg > 0 ? "\(unit.format(kg: kg)) × \(reps)" : "\(reps) reps"
-    }
-
-    /// Targets per exercise from past sessions; pass nil to include this one (the post-workout summary).
-    private func nextTargets(excluding current: WorkoutSession?) -> [String: Progression.Target] {
-        let byID = Dictionary(exercises.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        var result: [String: Progression.Target] = [:]
-        for planned in session.plan {
-            guard let exercise = byID[planned.exerciseID] else { continue }
-            result[exercise.id] = Progression.next(goal: goal, equipment: exercise.equipment, unit: unit, sets: planned.targetSets, reps: planned.targetReps,
-                                                   sessions: Progression.history(of: exercise.id, excluding: current, in: context))
-        }
-        return result
-    }
-
-    /// Plan position of the first exercise with sets still to do, or nil when every planned set is logged.
-    private var upNext: Int? {
-        session.plan.indices.first { index in
-            let planned = session.plan[index]
-            return session.sets.filter { $0.exercise?.id == planned.exerciseID }.count < planned.targetSets
-        }
-    }
-
-    private func sets(of exercise: Exercise) -> [SetEntry] {
-        session.sets.filter { $0.exercise?.id == exercise.id }.sorted { $0.loggedAt < $1.loggedAt }
-    }
-
-    /// Planned sets not logged yet, for the finish alert.
-    private var setsLeft: Int {
-        session.plan.reduce(0) { left, planned in
-            left + max(0, planned.targetSets - session.sets.filter { $0.exercise?.id == planned.exerciseID }.count)
-        }
-    }
-
-    /// Opens Set confirm, or first asks to resume when the workout is paused.
-    private func requestLog(_ exercise: Exercise) {
-        if session.pausedAt != nil { pausedLog = exercise } else { sheet = .log(exercise) }
-    }
-
-    private func log(_ exercise: Exercise, weightKg: Double, reps: Int) {
-        let entry = SetEntry(exercise: exercise, weightKg: weightKg, reps: reps)
-        session.sets.append(entry)
-        try? context.save()  // save each set at once so a killed app loses nothing
-        let isBest = session.isNewBest(entry, in: context)
-        toast = Toast(message: isBest ? "New best: \(load(kg: weightKg, reps: reps)) on \(exercise.name.lowercased())!" : "Set saved",
-                      isBest: isBest) {
-            session.endRest()
-            remove(entry)
-        }
-        // A finished step hands over to the next one with sets to do.
-        if let index = chosen, sets(of: exercise).count >= session.plan[index].targetSets { chosen = nil }
-        // Also resumes a paused workout: logging a set means training again.
-        if upNext == nil {
-            if session.pausedAt != nil { session.togglePause() }
-            session.endRest()
-        } else {
-            session.startRest(Double(goal.restSeconds))
-        }
-        try? context.save()
-    }
-
-    private func change(_ set: SetEntry, weightKg: Double, reps: Int) {
-        let old = (set.weightKg, set.reps)
-        set.weightKg = weightKg
-        set.reps = reps
-        try? context.save()
-        // Checked again, so a corrected typo can make (or stop being) a best.
-        let isBest = set.exercise.map { exercise in
-            session.isNewBest(set, in: context) ? "New best: \(load(kg: weightKg, reps: reps)) on \(exercise.name.lowercased())!" : nil
-        } ?? nil
-        toast = Toast(message: isBest ?? "Set updated", isBest: isBest != nil) {
-            set.weightKg = old.0
-            set.reps = old.1
-            try? context.save()
-        }
-    }
-
-    private func delete(_ set: SetEntry) {
-        guard let exercise = set.exercise else { return remove(set) }
-        let copy = (set.weightKg, set.reps, set.loggedAt)
-        remove(set)
-        toast = Toast(message: "Set deleted", isBest: false) {
-            session.sets.append(SetEntry(exercise: exercise, weightKg: copy.0, reps: copy.1, loggedAt: copy.2))
-            try? context.save()
-        }
-    }
-
-    private func remove(_ set: SetEntry) {
-        session.sets.removeAll { $0 == set }
-        context.delete(set)
-        try? context.save()
-    }
-
-    private func finish() {
-        var liveKcal: Double?
-        if #available(iOS 26.0, *) { liveKcal = LiveWorkout.shared.measuredKcal(startedAt: session.startedAt) }  // before finish stops it
-        guard session.finish(in: context) else { return }  // discarded, or a second tap
-        let nextKg = nextTargets(excluding: nil).compactMapValues { target in
-            target.change == .increase ? target.weightKg : nil
-        }
-        var summary = WorkoutSummary(session: session, nextKg: nextKg, targetRestSeconds: Double(goal.restSeconds), in: context)
-        summary.liveKcal = liveKcal
-        onFinish(summary)
-    }
 }
 
 /// One centred line under the clock: the live heart rate (iOS 26, with a paired strap), when it started and the sets logged.
