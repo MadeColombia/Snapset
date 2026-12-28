@@ -74,7 +74,7 @@ struct ScreenSnapshotTests {
             session.sets = (0..<legSets).map { SetEntry(exercise: legs, weightKg: 100, reps: 12, loggedAt: .now.addingTimeInterval(Double($0 - 4) * 150)) }
                 + (0..<pressSets).map { _ in SetEntry(exercise: press, weightKg: 47.5, reps: 12) }
             try? context.save()
-            return AnyView(NavigationStack { SessionView(session: session) { _ in } })
+            return AnyView(NavigationStack { SessionView(session: session, store: SwiftDataWorkoutStore(context: context)) { _ in } })
         }
         let screens: [(String, () -> AnyView)] = [
             ("start-workout", { AnyView(NavigationStack { StartWorkoutView() }) }),
@@ -123,7 +123,7 @@ struct ScreenSnapshotTests {
             done.sets += (0..<planned.targetSets).map { _ in SetEntry(exercise: exercise, weightKg: 40, reps: 12) }
         }
         try? context.save()
-        return AnyView(NavigationStack { SessionView(session: done) { _ in } })
+        return AnyView(NavigationStack { SessionView(session: done, store: SwiftDataWorkoutStore(context: context)) { _ in } })
     }
 
     /// The post-workout overview, with sample heart rate or with none in Health.
